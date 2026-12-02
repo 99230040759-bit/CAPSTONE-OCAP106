@@ -235,6 +235,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -242,6 +243,11 @@ from urllib.request import Request, urlopen
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 MAX_FRAMES = 8
 MAX_FRAME_BYTES = 200_000
+# Google returns these codes when a model is momentarily oversubscribed.
+RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+MAX_ATTEMPTS = 3
+RETRY_BACKOFF_SECONDS = 0.5
+DEFAULT_FALLBACK_MODELS = ("gemini-3.5-flash", "gemini-flash-latest", "gemini-3.8-flash")
 
 
 class VisionError(RuntimeError):
@@ -253,6 +259,14 @@ def vision_settings() -> dict[str, str]:
         "api_key": os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY", ""),
         "model": os.getenv("GEMINI_MODEL", DEFAULT_MODEL),
     }
+
+
+def fallback_models() -> list[str]:
+    """Models to try when the primary model is unavailable."""
+    raw = os.getenv("GEMINI_FALLBACK_MODELS")
+    if raw is not None:
+        return [name.strip() for name in raw.split(",") if name.strip()]
+    return list(DEFAULT_FALLBACK_MODELS)
 
 
 def _image_parts(frames: list[str]) -> list[dict]:
@@ -322,30 +336,44 @@ def recognize_sign(
             "responseSchema": schema,
         },
     }
+    body = json.dumps(payload).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": settings["api_key"],
+    }
+    models = [settings["model"]]
+    models.extend(name for name in fallback_models() if name != settings["model"])
+
+    result = None
     model = settings["model"]
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{quote(model, safe='')}:generateContent"
-    )
-    request = Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "x-goog-api-key": settings["api_key"],
-        },
-        method="POST",
-    )
-    try:
-        with urlopen(request, timeout=timeout) as response:
-            result = json.loads(response.read().decode("utf-8"))
-    except HTTPError as exc:
-        details = exc.read().decode("utf-8", errors="replace")[:300]
-        raise VisionError(f"Gemini API returned HTTP {exc.code}: {details}") from exc
-    except (URLError, TimeoutError) as exc:
-        raise VisionError(f"Gemini request failed: {exc}") from exc
-    except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
-        raise VisionError("Gemini returned an invalid response") from exc
+    last_error = VisionError("Gemini request failed")
+    for candidate in models:
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{quote(candidate, safe='')}:generateContent"
+        )
+        for attempt in range(MAX_ATTEMPTS):
+            request = Request(url, data=body, headers=headers, method="POST")
+            try:
+                with urlopen(request, timeout=timeout) as response:
+                    result = json.loads(response.read().decode("utf-8"))
+                model = candidate
+                break
+            except HTTPError as exc:
+                details = exc.read().decode("utf-8", errors="replace")[:300]
+                last_error = VisionError(f"Gemini API returned HTTP {exc.code}: {details}")
+                if exc.code not in RETRYABLE_STATUS:
+                    raise last_error from exc
+            except (URLError, TimeoutError) as exc:
+                last_error = VisionError(f"Gemini request failed: {exc}")
+            except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
+                raise VisionError("Gemini returned an invalid response") from exc
+            if attempt + 1 < MAX_ATTEMPTS:
+                time.sleep(RETRY_BACKOFF_SECONDS * (attempt + 1))
+        if result is not None:
+            break
+    if result is None:
+        raise last_error
 
     try:
         text = result["candidates"][0]["content"]["parts"][0]["text"]
